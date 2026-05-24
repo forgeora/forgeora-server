@@ -1,0 +1,12 @@
+- [x] Analyze existing FastAPI stub
+- [x] Fix broken router import by moving to app factory
+- [x] Add production-ready app factory with CORS, middleware, and handlers
+- [x] Add /healthz and /readyz endpoints
+- [x] Add router module with /ping
+- [x] Add PDF -> DOCX conversion route using Linux LibreOffice (soffice)
+- [x] Populate requirement.txt with production dependencies
+- [x] Add Procfile + .env templates
+- [ ] Update README with production run instructions
+- [ ] Add optional: request cleanup for temp conversion files
+- [ ] Verify conversion endpoint end-to-end with a sample PDF
+
