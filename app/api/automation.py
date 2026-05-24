@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 import time
+import base64
 import logging
 from datetime import datetime, timezone
 from typing import Dict, List, Any
@@ -36,6 +37,25 @@ if db is None:
 #   "screenshot_task": asyncio.Task
 # }
 sessions: Dict[str, Dict[str, Any]] = {}
+
+async def capture_milestone(session_id: str, page: Any, label: str):
+    if db is None:
+        return
+    try:
+        if not page or page.is_closed():
+            return
+        # Milestone screenshots are saved with higher quality for auditing
+        screenshot = await page.screenshot(type="jpeg", quality=80)
+        img_b64 = base64.b64encode(screenshot).decode("utf-8")
+        milestone = {
+            "ts": time.time(),
+            "label": label,
+            "url": page.url,
+            "data": f"data:image/jpeg;base64,{img_b64}"
+        }
+        await db.automation_sessions.update_one({"session_id": session_id}, {"$push": {"milestones": milestone}})
+    except Exception as e:
+        logger.error(f"Failed to capture milestone for {session_id}: {e}")
 
 def serialize_session(session: Dict[str, Any]) -> Dict[str, Any]:
     return {
@@ -190,6 +210,9 @@ async def run_session(session_id: str, url: str):
         # Start screenshot loop
         task = asyncio.create_task(screenshot_loop(session_id))
         session["screenshot_task"] = task
+
+        # Track every navigation
+        page.on("framenavigated", lambda frame: asyncio.create_task(capture_milestone(session_id, page, "navigation")) if frame == page.main_frame else None)
         
         # Navigate to target URL
         await page.goto(url)
@@ -230,6 +253,9 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
         # Start screenshot loop
         task = asyncio.create_task(screenshot_loop(session_id))
         session["screenshot_task"] = task
+
+        # Track every navigation during replay
+        page.on("framenavigated", lambda frame: asyncio.create_task(capture_milestone(session_id, page, "navigation")) if frame == page.main_frame else None)
         
         # Navigate to starting URL
         await page.goto(session["url"])
@@ -259,10 +285,22 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
                     y = event.get("y")
                     if x is not None and y is not None:
                         await page.mouse.click(x, y)
-                elif event_type == "keypress":
+                        # Capture milestone if the clicked element was a submit button
+                        el_info = event.get("element", {})
+                        if el_info.get("type") == "submit":
+                            asyncio.create_task(capture_milestone(session_id, page, "submit_click_replay"))
+                elif event_type in ("keypress", "keydown", "keyup"):
                     key = event.get("key")
                     if key:
                         await page.keyboard.press(key)
+                elif event_type == "input":
+                    val = event.get("key")
+                    if val:
+                        await page.keyboard.type(val)
+                elif event_type == "wheel":
+                    dx = event.get("deltaX", 0)
+                    dy = event.get("deltaY", 0)
+                    await page.mouse.wheel(dx, dy)
             except Exception as e:
                 logger.error(f"Error replaying event {event}: {e}")
                 
@@ -348,6 +386,38 @@ async def get_session(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
         
     return serialize_session(session)
+
+@router.patch("/{session_id}")
+async def update_session(session_id: str, payload: Dict[str, Any]):
+    new_events = payload.get("events")
+    if new_events is None:
+        raise HTTPException(status_code=400, detail="Events field is required")
+
+    # Update in-memory if session is live
+    if session_id in sessions:
+        sessions[session_id]["events"] = new_events
+        # Persist change to DB via existing helper
+        await save_session(session_id)
+    else:
+        # If session is not in memory, update DB directly
+        if db is not None:
+            try:
+                result = await db.automation_sessions.update_one(
+                    {"session_id": session_id},
+                    {
+                        "$set": {
+                            "events": new_events,
+                            "updated_at": datetime.now(timezone.utc)
+                        }
+                    }
+                )
+                if result.matched_count == 0:
+                    raise HTTPException(status_code=404, detail="Session not found")
+            except Exception as e:
+                logger.error(f"Failed to update session events in DB: {e}")
+                raise HTTPException(status_code=500, detail="Internal server error")
+
+    return {"message": "Session updated successfully"}
 
 @router.post("/{session_id}/stop")
 async def stop_session(session_id: str):
@@ -647,6 +717,17 @@ async def get_viewer(session_id: str):
         ws.send(JSON.stringify({ type: "keypress", key: e.key }));
       }
     });
+
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ 
+          type: "wheel", 
+          deltaX: e.deltaX, 
+          deltaY: e.deltaY 
+        }));
+      }
+    }, { passive: false });
   </script>
 </body>
 </html>
@@ -728,7 +809,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                                     text: (target.innerText || target.textContent || '').trim().substring(0, 100),
                                                     id: target.id || '',
                                                     className: target.className || '',
-                                                    href: target.getAttribute('href') || ''
+                                                    href: target.getAttribute('href') || '',
+                                                    type: target.type || ''
                                                 };
                                             }
                                             target = target.parentElement;
@@ -737,7 +819,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                             tagName: el.tagName.toUpperCase(),
                                             text: (el.innerText || el.textContent || '').trim().substring(0, 100),
                                             id: el.id || '',
-                                            className: el.className || ''
+                                            className: el.className || '',
+                                            type: el.type || ''
                                         };
                                     }
                                 """, [x, y])
@@ -749,6 +832,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                             event_record["y"] = y
                             if element_info:
                                 event_record["element"] = element_info
+                                # If it's a submit button, capture milestone
+                                if element_info.get("type") == "submit":
+                                    asyncio.create_task(capture_milestone(session_id, page, "submit_click"))
                             session["events"].append(event_record)
                             await save_session(session_id)
                             
@@ -759,6 +845,14 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                             event_record["key"] = key
                             session["events"].append(event_record)
                             await save_session(session_id)
+                    elif event_type == "wheel":
+                        delta_x = data.get("deltaX", 0)
+                        delta_y = data.get("deltaY", 0)
+                        await page.mouse.wheel(delta_x, delta_y)
+                        event_record["deltaX"] = delta_x
+                        event_record["deltaY"] = delta_y
+                        session["events"].append(event_record)
+                        await save_session(session_id)
                 except Exception as e:
                     logger.error(f"Error handling live interaction on {session_id}: {e}")
                     
