@@ -8,9 +8,12 @@ from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from app.api.automation import router as automation_router
+from app.api.automation_runs import router as automation_runs_router
 
 router = APIRouter()
+router.include_router(automation_runs_router, prefix="/automation-sessions", tags=["Automation Runs"])
 router.include_router(automation_router, prefix="/automation-sessions", tags=["Automation"])
+
 
 
 def cleanup_temp_dir(tmp_dir: str):

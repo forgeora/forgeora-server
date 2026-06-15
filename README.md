@@ -34,5 +34,3 @@ gunicorn -k uvicorn.workers.UvicornWorker app.main:create_app --factory \
 ## Environment
 A sample `.env` is included.
 
-# forgeora-server
-# forgeora-server

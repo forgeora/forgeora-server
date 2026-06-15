@@ -57,13 +57,33 @@ async def capture_milestone(session_id: str, page: Any, label: str):
     except Exception as e:
         logger.error(f"Failed to capture milestone for {session_id}: {e}")
 
+async def capture_session_step(session_id: str, page: Any, event_type: str):
+    session = sessions.get(session_id)
+    if not session:
+        return
+    try:
+        if not page or page.is_closed():
+            return
+        screenshot = await page.screenshot(type="jpeg", quality=80)
+        img_b64 = base64.b64encode(screenshot).decode("utf-8")
+        session["events"].append({
+            "type": event_type,
+            "ts": time.time(),
+            "screenshot": f"data:image/jpeg;base64,{img_b64}"
+        })
+        await save_session(session_id)
+    except Exception as e:
+        logger.error(f"Failed to capture {event_type} step for {session_id}: {e}")
+
 def serialize_session(session: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "sessionId": session["session_id"],
         "status": session["status"],
         "novncUrl": session["novnc_url"],
         "url": session["url"],
-        "events": session["events"]
+        "events": session["events"],
+        "runs": session.get("runs") or [],
+        "currentEventIndex": session.get("current_event_index")
     }
 
 async def save_session(session_id: str):
@@ -84,6 +104,13 @@ async def save_session(session_id: str):
             pass
 
     try:
+        created_at_val = session.get("created_at")
+        # `created_at` should be a unix timestamp (float/int). If it's already a datetime, keep it.
+        if isinstance(created_at_val, datetime):
+            created_at_dt = created_at_val
+        else:
+            created_at_dt = datetime.fromtimestamp(created_at_val or time.time(), tz=timezone.utc)
+
         await db.automation_sessions.update_one(
             {"session_id": session_id},
             {
@@ -92,12 +119,13 @@ async def save_session(session_id: str):
                     "status": session["status"],
                     "novnc_url": session["novnc_url"],
                     "events": session["events"],
+                    "runs": session.get("runs") or [],
                     "storage_state": storage_state,
-                    "updated_at": datetime.now(timezone.utc)
+                    "updated_at": datetime.now(timezone.utc),
                 },
                 "$setOnInsert": {
                     "session_id": session_id,
-                    "created_at": datetime.fromtimestamp(session["created_at"], tz=timezone.utc),
+                    "created_at": created_at_dt,
                 },
             },
             upsert=True,
@@ -196,33 +224,34 @@ async def run_session(session_id: str, url: str):
         
         page = await context.new_page()
         session["page"] = page
-        
-        session["status"] = "recording"
-        await save_session(session_id)
-        
-        # Broadcast status to websockets
-        for ws in session["active_connections"]:
-            try:
-                await ws.send_json({"type": "status", "status": "recording"})
-            except Exception:
-                pass
-                
-        # Start screenshot loop
-        task = asyncio.create_task(screenshot_loop(session_id))
-        session["screenshot_task"] = task
 
         # Track every navigation
         page.on("framenavigated", lambda frame: asyncio.create_task(capture_milestone(session_id, page, "navigation")) if frame == page.main_frame else None)
         
         # Navigate to target URL
         await page.goto(url)
+        await capture_session_step(session_id, page, "session_start")
+
+        session["status"] = "recording"
+        await save_session(session_id)
+
+        # Broadcast status to websockets
+        for ws in session["active_connections"]:
+            try:
+                await ws.send_json({"type": "status", "status": "recording"})
+            except Exception:
+                pass
+
+        # Start screenshot loop
+        task = asyncio.create_task(screenshot_loop(session_id))
+        session["screenshot_task"] = task
     except Exception as e:
         logger.error(f"Failed to start Playwright session {session_id}: {e}")
         session["status"] = "failed"
         await save_session(session_id)
         await cleanup_session_resources(session_id)
 
-async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
+async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run_id: str):
     session = sessions.get(session_id)
     if not session:
         return
@@ -263,11 +292,22 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
         
         # Replay events
         last_ts = None
-        for event in events:
+        runs = session.get("runs") or []
+        run_ref = next((r for r in runs if r.get("runId") == run_id), None)
+
+        # Ensure we have a run object with a steps array to update.
+        # If not present, do best-effort: populate by index with pending shells.
+        if run_ref is not None and not isinstance(run_ref.get("steps"), list):
+            run_ref["steps"] = []
+
+        for event_index, event in enumerate(events):
             if session["status"] != "replaying":
                 break
                 
             event_type = event.get("type")
+            if event_type in ("session_start", "session_stop"):
+                continue
+            session["current_event_index"] = event_index
             ts = event.get("ts")
             
             # Add realistic delay if timestamp is present
@@ -279,11 +319,42 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
                 
             last_ts = ts
             
+            step_updated = False
+            step_ref = None
+            if run_ref is not None:
+                steps = run_ref.get("steps") or []
+                if event_index < len(steps):
+                    step_ref = steps[event_index]
+                else:
+                    # Extend steps array so index aligns with event_index
+                    # (client mapping uses raw session event index)
+                    while len(steps) < event_index:
+                        steps.append({
+                            "stepId": f"{run_id}-{len(steps)}",
+                            "index": len(steps),
+                            "status": "pending",
+                        })
+                    # add current placeholder
+                    steps.append({
+                        "stepId": f"{run_id}-{event_index}",
+                        "index": event_index,
+                        "status": "pending",
+                    })
+                    run_ref["steps"] = steps
+                    step_ref = steps[event_index]
+
+            started_at = time.time()
             try:
                 if event_type == "click":
                     x = event.get("x")
                     y = event.get("y")
                     if x is not None and y is not None:
+                        await page.mouse.move(x, y)
+                        for ws in session["active_connections"]:
+                            try:
+                                await ws.send_json({"type": "replay_pointer", "x": x, "y": y})
+                            except Exception:
+                                pass
                         await page.mouse.click(x, y)
                         # Capture milestone if the clicked element was a submit button
                         el_info = event.get("element", {})
@@ -303,12 +374,55 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]]):
                     await page.mouse.wheel(dx, dy)
             except Exception as e:
                 logger.error(f"Error replaying event {event}: {e}")
-                
+                # Mark run step as failed
+                if step_ref is not None:
+                    step_ref["status"] = "failed"
+                    step_ref["errorStack"] = str(e)
+                    step_ref["message"] = str(e)
+                    step_ref["startedAt"] = step_ref.get("startedAt") or int(started_at * 1000)
+                    step_ref["finishedAt"] = int(time.time() * 1000)
+                    step_ref["durationMs"] = int((step_ref["finishedAt"] - step_ref["startedAt"]))
+                    step_updated = True
+
+                    # Update run summaries
+                    steps = run_ref.get("steps") or []
+                    run_ref["totalSteps"] = len(steps)
+                    run_ref["failedSteps"] = len([s for s in steps if s.get("status") == "failed"])
+                    run_ref["status"] = "failed"
+                    run_ref["finishedAt"] = int(time.time() * 1000)
+            else:
+                # No exception: mark run step as success (rule #1)
+                if step_ref is not None:
+                    finished_at = int(time.time() * 1000)
+                    started_raw = step_ref.get("startedAt")
+                    started_ms = (
+                        int(started_raw.timestamp() * 1000)
+                        if hasattr(started_raw, "timestamp")
+                        else (int(started_raw) if started_raw is not None else int(started_at * 1000))
+                    )
+                    step_ref["status"] = "success"
+                    step_ref["message"] = step_ref.get("message") or None
+                    step_ref["startedAt"] = started_ms
+                    step_ref["finishedAt"] = finished_at
+                    step_ref["durationMs"] = int(finished_at - started_ms)
+                    step_updated = True
+
+                    steps = run_ref.get("steps") or []
+                    run_ref["totalSteps"] = len(steps)
+                    run_ref["failedSteps"] = len([s for s in steps if s.get("status") == "failed"])
+
+            finally:
+                # Persist after each step update so UI can show progress.
+                if step_updated and run_ref is not None:
+                    await save_session(session_id)
+
+        session["current_event_index"] = None
         session["status"] = "done"
         await save_session(session_id)
         
     except Exception as e:
         logger.error(f"Failed to replay session {session_id}: {e}")
+        session["current_event_index"] = None
         session["status"] = "failed"
         await save_session(session_id)
     finally:
@@ -332,6 +446,7 @@ async def create_session(payload: Dict[str, str], background_tasks: BackgroundTa
         "status": "starting",
         "novnc_url": novnc_url,
         "events": [],
+        "current_event_index": None,
         "created_at": time.time(),
         "active_connections": [],
         "playwright": None,
@@ -381,7 +496,9 @@ async def get_session(session_id: str):
                 "status": db_sess["status"],
                 "novncUrl": db_sess["novnc_url"],
                 "url": db_sess["url"],
-                "events": db_sess["events"]
+                "events": db_sess["events"],
+                "runs": db_sess.get("runs") or [],
+                "currentEventIndex": None
             }
         raise HTTPException(status_code=404, detail="Session not found")
         
@@ -424,7 +541,11 @@ async def stop_session(session_id: str):
     session = sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-        
+
+    if session["status"] == "recording":
+        await capture_session_step(session_id, session.get("page"), "session_stop")
+
+    session["current_event_index"] = None
     session["status"] = "done"
     await save_session(session_id)
     await cleanup_session_resources(session_id)
@@ -462,6 +583,7 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
         "status": "replaying",
         "novnc_url": novnc_url,
         "events": events,
+        "current_event_index": None,
         "created_at": time.time(),
         "active_connections": [],
         "playwright": None,
@@ -472,7 +594,7 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
     }
     
     await save_session(session_id)
-    background_tasks.add_task(replay_session_task, session_id, events)
+    background_tasks.add_task(replay_session_task, session_id, events, uuid.uuid4().hex)
     return {"message": "Replay started"}
 
 @router.get("/{session_id}/viewer", response_class=HTMLResponse)
@@ -581,6 +703,34 @@ async def get_viewer(session_id: str):
       outline: none;
       box-shadow: 0 0 0 2px #3b82f6;
     }
+    .replay-pointer {
+      position: absolute;
+      z-index: 6;
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      background: #2563eb;
+      border: 2px solid white;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.8);
+      opacity: 0;
+      pointer-events: none;
+      transform: translate(-50%, -50%);
+    }
+    .replay-pointer.tap {
+      animation: replay-tap 700ms ease-out;
+    }
+    .replay-pointer::after {
+      content: "";
+      position: absolute;
+      inset: -2px;
+      border: 2px solid #60a5fa;
+      border-radius: inherit;
+    }
+    @keyframes replay-tap {
+      0% { opacity: 1; transform: translate(-50%, -50%) scale(0.75); }
+      35% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+      100% { opacity: 0; transform: translate(-50%, -50%) scale(3); }
+    }
     .loading-overlay {
       position: absolute;
       inset: 0;
@@ -617,12 +767,13 @@ async def get_viewer(session_id: str):
     <span id="stateBadge" class="badge">Session</span>
     <span id="connBadge" class="badge conn dis">Connecting</span>
   </header>
-  <div class="screen-container">
+  <div id="screenContainer" class="screen-container">
     <div id="loadingOverlay" class="loading-overlay">
       <div class="spinner"></div>
       <div id="loadingText">Initializing session...</div>
     </div>
     <canvas id="vncCanvas" width="1280" height="800" tabindex="0"></canvas>
+    <div id="replayPointer" class="replay-pointer" aria-hidden="true"></div>
   </div>
 
   <script>
@@ -636,7 +787,9 @@ async def get_viewer(session_id: str):
     const connBadge = document.getElementById("connBadge");
     const loadingOverlay = document.getElementById("loadingOverlay");
     const loadingText = document.getElementById("loadingText");
+    const screenContainer = document.getElementById("screenContainer");
     const canvas = document.getElementById("vncCanvas");
+    const replayPointer = document.getElementById("replayPointer");
     const ctx = canvas.getContext("2d");
 
     urlBar.textContent = targetUrl;
@@ -647,6 +800,16 @@ async def get_viewer(session_id: str):
       statusDot.className = "status-dot " + (status === "recording" ? "" : status === "replaying" ? "replaying" : "disconnected");
     }
     updateStateUI(initialStatus);
+
+    function showReplayPointer(x, y) {
+      const canvasRect = canvas.getBoundingClientRect();
+      const containerRect = screenContainer.getBoundingClientRect();
+      replayPointer.style.left = `${canvasRect.left - containerRect.left + screenContainer.scrollLeft + (x / canvas.width) * canvasRect.width}px`;
+      replayPointer.style.top = `${canvasRect.top - containerRect.top + screenContainer.scrollTop + (y / canvas.height) * canvasRect.height}px`;
+      replayPointer.classList.remove("tap");
+      void replayPointer.offsetWidth;
+      replayPointer.classList.add("tap");
+    }
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/api/automation-sessions/${sessionId}/ws`;
@@ -689,6 +852,8 @@ async def get_viewer(session_id: str):
           const msg = JSON.parse(event.data);
           if (msg.type === "status") {
             updateStateUI(msg.status);
+          } else if (msg.type === "replay_pointer") {
+            showReplayPointer(msg.x, msg.y);
           }
         } catch(e) {
           console.error(e);
@@ -751,6 +916,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                 "status": db_sess["status"],
                 "novnc_url": db_sess["novnc_url"],
                 "events": db_sess.get("events", []),
+                "current_event_index": None,
                 "created_at": db_sess.get("created_at", time.time()),
                 "active_connections": [],
                 "playwright": None,
