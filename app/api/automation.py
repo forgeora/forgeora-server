@@ -81,12 +81,18 @@ async def capture_milestone(session_id: str, page: Any, label: str):
         screenshot = await page.screenshot(type="jpeg", quality=80)
         img_b64 = base64.b64encode(screenshot).decode("utf-8")
         milestone = {
+            "session_id": session_id,
             "ts": time.time(),
             "label": label,
             "url": page.url,
             "data": f"data:image/jpeg;base64,{img_b64}"
         }
-        await db.automation_sessions.update_one({"session_id": session_id}, {"$push": {"milestones": milestone}})
+        res = await db.automation_milestones.insert_one(milestone)
+        milestone_id = res.inserted_id
+        await db.automation_sessions.update_one(
+            {"session_id": session_id},
+            {"$push": {"milestones": milestone_id}}
+        )
     except Exception as e:
         logger.error(f"Failed to capture milestone for {session_id}: {e}")
 
@@ -108,8 +114,25 @@ async def capture_session_step(session_id: str, page: Any, event_type: str):
     except Exception as e:
         logger.error(f"Failed to capture {event_type} step for {session_id}: {e}")
 
+from bson import ObjectId
+
+def clean_mongo_doc(doc: Any) -> Any:
+    if isinstance(doc, list):
+        return [clean_mongo_doc(x) for x in doc]
+    if isinstance(doc, dict):
+        cleaned = {}
+        for k, v in doc.items():
+            if isinstance(v, ObjectId):
+                cleaned[k] = str(v)
+            else:
+                cleaned[k] = clean_mongo_doc(v)
+        return cleaned
+    if isinstance(doc, ObjectId):
+        return str(doc)
+    return doc
+
 def serialize_session(session: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    res = {
         "sessionId": session["session_id"],
         "status": session["status"],
         "novncUrl": session["novnc_url"],
@@ -119,6 +142,9 @@ def serialize_session(session: Dict[str, Any]) -> Dict[str, Any]:
         "currentEventIndex": session.get("current_event_index"),
         "config": session.get("config", {})
     }
+    if "milestones" in session:
+        res["milestones"] = session["milestones"]
+    return clean_mongo_doc(res)
 
 async def save_session(session_id: str):
     session = sessions.get(session_id)
@@ -138,6 +164,84 @@ async def save_session(session_id: str):
             pass
 
     try:
+        # 1. Save/upsert individual events into db.automation_events
+        event_ids = []
+        for event in session.get("events") or []:
+            if isinstance(event, dict):
+                event["session_id"] = session_id
+                eid = event.get("_id")
+                if eid:
+                    if isinstance(eid, str):
+                        eid = ObjectId(eid)
+                        event["_id"] = eid
+                    event_copy = {k: v for k, v in event.items() if k != "_id"}
+                    await db.automation_events.update_one({"_id": eid}, {"$set": event_copy})
+                else:
+                    res = await db.automation_events.insert_one(event)
+                    eid = res.inserted_id
+                    event["_id"] = eid
+                event_ids.append(eid)
+            elif isinstance(event, ObjectId):
+                event_ids.append(event)
+
+        # 2. Save/upsert individual runs into db.automation_runs
+        run_ids = []
+        for run in session.get("runs") or []:
+            if isinstance(run, dict):
+                run["session_id"] = session_id
+                rid = run.get("_id")
+                if rid:
+                    if isinstance(rid, str):
+                        rid = ObjectId(rid)
+                        run["_id"] = rid
+                    run_copy = {k: v for k, v in run.items() if k != "_id"}
+                    await db.automation_runs.update_one({"_id": rid}, {"$set": run_copy})
+                else:
+                    res = await db.automation_runs.insert_one(run)
+                    rid = res.inserted_id
+                    run["_id"] = rid
+                run_ids.append(rid)
+            elif isinstance(run, ObjectId):
+                run_ids.append(run)
+
+        # 2b. Save/upsert individual milestones if present
+        milestone_ids = None
+        if "milestones" in session:
+            milestone_ids = []
+            for milestone in session.get("milestones") or []:
+                if isinstance(milestone, dict):
+                    milestone["session_id"] = session_id
+                    mid = milestone.get("_id")
+                    if mid:
+                        if isinstance(mid, str):
+                            mid = ObjectId(mid)
+                            milestone["_id"] = mid
+                        milestone_copy = {k: v for k, v in milestone.items() if k != "_id"}
+                        await db.automation_milestones.update_one({"_id": mid}, {"$set": milestone_copy})
+                    else:
+                        res = await db.automation_milestones.insert_one(milestone)
+                        mid = res.inserted_id
+                        milestone["_id"] = mid
+                    milestone_ids.append(mid)
+                elif isinstance(milestone, ObjectId):
+                    milestone_ids.append(milestone)
+
+            # Clean up orphaned milestones
+            await db.automation_milestones.delete_many({
+                "session_id": session_id,
+                "_id": {"$nin": milestone_ids}
+            })
+
+        # 3. Clean up orphaned events and runs
+        await db.automation_events.delete_many({
+            "session_id": session_id,
+            "_id": {"$nin": event_ids}
+        })
+        await db.automation_runs.delete_many({
+            "session_id": session_id,
+            "_id": {"$nin": run_ids}
+        })
+
         created_at_val = session.get("created_at")
         # `created_at` should be a unix timestamp (float/int). If it's already a datetime, keep it.
         if isinstance(created_at_val, datetime):
@@ -145,19 +249,23 @@ async def save_session(session_id: str):
         else:
             created_at_dt = datetime.fromtimestamp(created_at_val or time.time(), tz=timezone.utc)
 
+        update_fields = {
+            "url": session["url"],
+            "status": session["status"],
+            "novnc_url": session["novnc_url"],
+            "events": event_ids,
+            "runs": run_ids,
+            "storage_state": storage_state,
+            "config": session.get("config", {}),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if milestone_ids is not None:
+            update_fields["milestones"] = milestone_ids
+
         await db.automation_sessions.update_one(
             {"session_id": session_id},
             {
-                "$set": {
-                    "url": session["url"],
-                    "status": session["status"],
-                    "novnc_url": session["novnc_url"],
-                    "events": session["events"],
-                    "runs": session.get("runs") or [],
-                    "storage_state": storage_state,
-                    "config": session.get("config", {}),
-                    "updated_at": datetime.now(timezone.utc),
-                },
+                "$set": update_fields,
                 "$setOnInsert": {
                     "session_id": session_id,
                     "created_at": created_at_dt,
@@ -171,7 +279,45 @@ async def save_session(session_id: str):
 async def get_session_db(session_id: str):
     if db is not None:
         try:
-            return await db.automation_sessions.find_one({"session_id": session_id})
+            doc = await db.automation_sessions.find_one({"session_id": session_id})
+            if doc:
+                # Populate events
+                event_ids = doc.get("events") or []
+                events_cursor = db.automation_events.find({"_id": {"$in": event_ids}})
+                events_list = await events_cursor.to_list(length=None)
+                events_map = {str(e["_id"]): e for e in events_list}
+                populated_events = []
+                for eid in event_ids:
+                    eid_str = str(eid)
+                    if eid_str in events_map:
+                        populated_events.append(events_map[eid_str])
+                doc["events"] = populated_events
+
+                # Populate runs
+                run_ids = doc.get("runs") or []
+                runs_cursor = db.automation_runs.find({"_id": {"$in": run_ids}})
+                runs_list = await runs_cursor.to_list(length=None)
+                runs_map = {str(r["_id"]): r for r in runs_list}
+                populated_runs = []
+                for rid in run_ids:
+                    rid_str = str(rid)
+                    if rid_str in runs_map:
+                        populated_runs.append(runs_map[rid_str])
+                doc["runs"] = populated_runs
+
+                # Populate milestones
+                milestone_ids = doc.get("milestones") or []
+                milestones_cursor = db.automation_milestones.find({"_id": {"$in": milestone_ids}})
+                milestones_list = await milestones_cursor.to_list(length=None)
+                milestones_map = {str(m["_id"]): m for m in milestones_list}
+                populated_milestones = []
+                for mid in milestone_ids:
+                    mid_str = str(mid)
+                    if mid_str in milestones_map:
+                        populated_milestones.append(milestones_map[mid_str])
+                doc["milestones"] = populated_milestones
+
+                return doc
         except Exception as e:
             logger.error(f"Failed to get session from DB: {e}")
     return None
@@ -185,6 +331,16 @@ async def cleanup_session_resources(session_id: str):
     task = session.get("screenshot_task")
     if task and not task.done():
         task.cancel()
+        
+    # Cancel scroll debounce task
+    debounce_task = session.get("scroll_debounce_task")
+    if debounce_task and not debounce_task.done():
+        debounce_task.cancel()
+        
+    # Cancel typing debounce task
+    typing_debounce_task = session.get("typing_debounce_task")
+    if typing_debounce_task and not typing_debounce_task.done():
+        typing_debounce_task.cancel()
         
     # Close playwright page/browser
     page = session.get("page")
@@ -634,6 +790,8 @@ async def create_session(payload: Dict[str, Any], background_tasks: BackgroundTa
         "context": None,
         "page": None,
         "screenshot_task": None,
+        "scroll_debounce_task": None,
+        "typing_debounce_task": None,
         "config": payload.get("config", {})
     }
     
@@ -699,7 +857,7 @@ async def get_session(session_id: str, summary: bool = False):
                     "runsFailedCount": len([r for r in runs_list if r.get("status") == "failed"]),
                     "currentEventIndex": None
                 }
-            return {
+            res = {
                 "sessionId": db_sess["session_id"],
                 "status": db_sess["status"],
                 "novncUrl": db_sess["novnc_url"],
@@ -709,6 +867,9 @@ async def get_session(session_id: str, summary: bool = False):
                 "currentEventIndex": None,
                 "config": db_sess.get("config", {})
             }
+            if "milestones" in db_sess:
+                res["milestones"] = db_sess["milestones"]
+            return clean_mongo_doc(res)
         raise HTTPException(status_code=404, detail="Session not found")
         
     if summary:
@@ -738,23 +899,27 @@ async def update_session(session_id: str, payload: Dict[str, Any]):
         # Persist change to DB via existing helper
         await save_session(session_id)
     else:
-        # If session is not in memory, update DB directly
-        if db is not None:
-            try:
-                result = await db.automation_sessions.update_one(
-                    {"session_id": session_id},
-                    {
-                        "$set": {
-                            "events": new_events,
-                            "updated_at": datetime.now(timezone.utc)
-                        }
-                    }
-                )
-                if result.matched_count == 0:
-                    raise HTTPException(status_code=404, detail="Session not found")
-            except Exception as e:
-                logger.error(f"Failed to update session events in DB: {e}")
-                raise HTTPException(status_code=500, detail="Internal server error")
+        # If session is not in memory, update DB cleanly using save_session
+        db_sess = await get_session_db(session_id)
+        if not db_sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        
+        sessions[session_id] = {
+            "session_id": session_id,
+            "url": db_sess.get("url"),
+            "status": db_sess.get("status"),
+            "novnc_url": db_sess.get("novnc_url"),
+            "events": new_events,
+            "runs": db_sess.get("runs") or [],
+            "created_at": db_sess.get("created_at") or time.time(),
+            "active_connections": [],
+            "config": db_sess.get("config", {})
+        }
+        try:
+            await save_session(session_id)
+        finally:
+            if session_id in sessions:
+                del sessions[session_id]
 
     return {"message": "Session updated successfully"}
 
@@ -816,6 +981,8 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
         "context": None,
         "page": None,
         "screenshot_task": None,
+        "scroll_debounce_task": None,
+        "typing_debounce_task": None,
         "config": config
     }
     
@@ -1175,6 +1342,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                 "context": None,
                 "page": None,
                 "screenshot_task": None,
+                "scroll_debounce_task": None,
+                "typing_debounce_task": None,
                 "config": db_sess.get("config", {})
             }
             session = sessions[session_id]
@@ -1377,8 +1546,6 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                         if last_event.get("key"):
                                             last_event["key"] = last_event["key"][:-1]
                                     event_record = last_event
-                                    has_executed = True
-                                    is_grouped_update = True
                                 else:
                                     event_record["key"] = key
                                     # Populate element info for non-grouped typing start step
@@ -1386,14 +1553,80 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                         event_record["element"] = active_el_info
                                         event_record["selector"] = active_el_info["selector"]
                                         event_record["type"] = "input" if is_printable else "keypress"
-                                    has_executed = True
+                                    session["events"].append(event_record)
+                                
+                                # Debounce the screenshot and DB save for typing
+                                debounce_task = session.get("typing_debounce_task")
+                                if debounce_task and not debounce_task.done():
+                                    debounce_task.cancel()
+                                    
+                                async def capture_final_typing(s_id, ev_rec):
+                                    try:
+                                        await asyncio.sleep(0.5)
+                                        sess = sessions.get(s_id)
+                                        if not sess:
+                                            return
+                                        pg = sess.get("page")
+                                        if pg and not pg.is_closed():
+                                            ev_rec["url"] = pg.url
+                                            screenshot = await pg.screenshot(type="jpeg", quality=60)
+                                            img_b64 = base64.b64encode(screenshot).decode("utf-8")
+                                            ev_rec["screenshot"] = f"data:image/jpeg;base64,{img_b64}"
+                                        await save_session(s_id)
+                                    except asyncio.CancelledError:
+                                        pass
+                                    except Exception as err:
+                                        logger.error(f"Error in typing debounce capture: {err}")
+                                        
+                                session["typing_debounce_task"] = asyncio.create_task(capture_final_typing(session_id, event_record))
+                                has_executed = False
                     elif event_type == "wheel":
                         delta_x = data.get("deltaX", 0)
                         delta_y = data.get("deltaY", 0)
                         await page.mouse.wheel(delta_x, delta_y)
-                        event_record["deltaX"] = delta_x
-                        event_record["deltaY"] = delta_y
-                        has_executed = True
+                        
+                        last_event = session["events"][-1] if session["events"] else None
+                        should_group = (
+                            last_event is not None
+                            and last_event.get("type") == "wheel"
+                            and (time.time() - last_event.get("ts", 0)) < 2.0
+                        )
+                        
+                        if should_group:
+                            last_event["deltaX"] = last_event.get("deltaX", 0) + delta_x
+                            last_event["deltaY"] = last_event.get("deltaY", 0) + delta_y
+                            last_event["ts"] = time.time()
+                            event_record = last_event
+                        else:
+                            event_record["deltaX"] = delta_x
+                            event_record["deltaY"] = delta_y
+                            session["events"].append(event_record)
+                        
+                        # Debounce the screenshot and DB save
+                        debounce_task = session.get("scroll_debounce_task")
+                        if debounce_task and not debounce_task.done():
+                            debounce_task.cancel()
+                            
+                        async def capture_final_scroll(s_id, ev_rec):
+                            try:
+                                await asyncio.sleep(0.5)
+                                sess = sessions.get(s_id)
+                                if not sess:
+                                    return
+                                pg = sess.get("page")
+                                if pg and not pg.is_closed():
+                                    ev_rec["url"] = pg.url
+                                    screenshot = await pg.screenshot(type="jpeg", quality=60)
+                                    img_b64 = base64.b64encode(screenshot).decode("utf-8")
+                                    ev_rec["screenshot"] = f"data:image/jpeg;base64,{img_b64}"
+                                await save_session(s_id)
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception as err:
+                                logger.error(f"Error in scroll debounce capture: {err}")
+                                
+                        session["scroll_debounce_task"] = asyncio.create_task(capture_final_scroll(session_id, event_record))
+                        has_executed = False
 
                     if has_executed:
                         # Let browser settle briefly
