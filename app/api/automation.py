@@ -3,6 +3,9 @@ import uuid
 import time
 import base64
 import logging
+import urllib.parse
+import ipaddress
+import socket
 from datetime import datetime, timezone
 from typing import Dict, List, Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
@@ -10,6 +13,36 @@ from fastapi.responses import HTMLResponse
 from playwright.async_api import async_playwright
 from motor.motor_asyncio import AsyncIOMotorClient
 from app.core.config import settings
+
+def is_internal_ip(url_str: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url_str)
+        hostname = parsed.hostname
+        if not hostname:
+            return True
+        
+        if hostname.lower() in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            return True
+        
+        ip_info = socket.getaddrinfo(hostname, None)
+        for item in ip_info:
+            ip = item[4][0]
+            if ip.startswith("[") and ip.endswith("]"):
+                ip = ip[1:-1]
+            ip_obj = ipaddress.ip_address(ip)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+                return True
+    except Exception:
+        pass
+    return False
+
+async def route_ssrf_protection(route):
+    url = route.request.url
+    if is_internal_ip(url):
+        logging.getLogger(__name__).warning(f"Blocking SSRF request to internal URL: {url}")
+        await route.abort("blockedbyclient")
+    else:
+        await route.continue_()
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -83,7 +116,8 @@ def serialize_session(session: Dict[str, Any]) -> Dict[str, Any]:
         "url": session["url"],
         "events": session["events"],
         "runs": session.get("runs") or [],
-        "currentEventIndex": session.get("current_event_index")
+        "currentEventIndex": session.get("current_event_index"),
+        "config": session.get("config", {})
     }
 
 async def save_session(session_id: str):
@@ -121,6 +155,7 @@ async def save_session(session_id: str):
                     "events": session["events"],
                     "runs": session.get("runs") or [],
                     "storage_state": storage_state,
+                    "config": session.get("config", {}),
                     "updated_at": datetime.now(timezone.utc),
                 },
                 "$setOnInsert": {
@@ -212,15 +247,50 @@ async def run_session(session_id: str, url: str):
     if not session:
         return
     
+    if is_internal_ip(url):
+        logger.error(f"Blocking navigation to internal IP in session {session_id}: {url}")
+        session["status"] = "failed"
+        await save_session(session_id)
+        return
+
     try:
         pw = await async_playwright().start()
         session["playwright"] = pw
         
-        browser = await pw.chromium.launch(headless=True)
+        config = session.get("config", {})
+        browser_name = config.get("browserName", "chromium")
+        
+        if browser_name == "firefox":
+            browser = await pw.firefox.launch(headless=True)
+        elif browser_name == "webkit":
+            browser = await pw.webkit.launch(headless=True)
+        else:
+            browser = await pw.chromium.launch(headless=True)
+            
         session["browser"] = browser
         
-        context = await browser.new_context(viewport={"width": 1280, "height": 800})
+        db_sess = await get_session_db(session_id)
+        storage_state = db_sess.get("storage_state") if db_sess else None
+        
+        width = config.get("viewportWidth", 1280)
+        height = config.get("viewportHeight", 800)
+        ignore_https_errors = config.get("ignoreHTTPSErrors", False)
+        user_agent = config.get("userAgent")
+        geolocation = config.get("geolocation")
+        permissions = ["geolocation"] if geolocation else []
+        
+        context = await browser.new_context(
+            viewport={"width": width, "height": height},
+            storage_state=storage_state,
+            ignore_https_errors=ignore_https_errors,
+            user_agent=user_agent,
+            geolocation=geolocation,
+            permissions=permissions
+        )
         session["context"] = context
+        
+        # Enable SSRF routing protection
+        await context.route("**/*", route_ssrf_protection)
         
         page = await context.new_page()
         session["page"] = page
@@ -256,15 +326,54 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
     if not session:
         return
     
+    if is_internal_ip(session["url"]):
+        logger.error(f"Blocking navigation to internal IP in replay session {session_id}: {session['url']}")
+        session["status"] = "failed"
+        await save_session(session_id)
+        return
+
     try:
         pw = await async_playwright().start()
         session["playwright"] = pw
         
-        browser = await pw.chromium.launch(headless=True)
+        config = session.get("config") if session else None
+        if not config:
+            db_sess = await get_session_db(session_id)
+            config = db_sess.get("config", {}) if db_sess else {}
+            
+        browser_name = config.get("browserName", "chromium")
+        
+        if browser_name == "firefox":
+            browser = await pw.firefox.launch(headless=True)
+        elif browser_name == "webkit":
+            browser = await pw.webkit.launch(headless=True)
+        else:
+            browser = await pw.chromium.launch(headless=True)
+            
         session["browser"] = browser
         
-        context = await browser.new_context(viewport={"width": 1280, "height": 800})
+        db_sess = await get_session_db(session_id)
+        storage_state = db_sess.get("storage_state") if db_sess else None
+        
+        width = config.get("viewportWidth", 1280)
+        height = config.get("viewportHeight", 800)
+        ignore_https_errors = config.get("ignoreHTTPSErrors", False)
+        user_agent = config.get("userAgent")
+        geolocation = config.get("geolocation")
+        permissions = ["geolocation"] if geolocation else []
+        
+        context = await browser.new_context(
+            viewport={"width": width, "height": height},
+            storage_state=storage_state,
+            ignore_https_errors=ignore_https_errors,
+            user_agent=user_agent,
+            geolocation=geolocation,
+            permissions=permissions
+        )
         session["context"] = context
+        
+        # Enable SSRF routing protection
+        await context.route("**/*", route_ssrf_protection)
         
         page = await context.new_page()
         session["page"] = page
@@ -286,6 +395,22 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
         # Track every navigation during replay
         page.on("framenavigated", lambda frame: asyncio.create_task(capture_milestone(session_id, page, "navigation")) if frame == page.main_frame else None)
         
+        # Monitor API/navigation request failures (4xx/5xx status codes)
+        failed_responses = []
+
+        def handle_response(response):
+            try:
+                if response.request.resource_type in ("fetch", "xhr", "document") and 400 <= response.status < 600:
+                    failed_responses.append({
+                        "url": response.url,
+                        "status": response.status,
+                        "method": response.request.method
+                    })
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
+
         # Navigate to starting URL
         await page.goto(session["url"])
         await asyncio.sleep(2) # wait for page to stabilize
@@ -344,11 +469,20 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                     step_ref = steps[event_index]
 
             started_at = time.time()
+            failed_responses.clear()
             try:
                 if event_type == "click":
+                    selector = event.get("selector") or event.get("element", {}).get("selector")
                     x = event.get("x")
                     y = event.get("y")
-                    if x is not None and y is not None:
+                    
+                    if selector:
+                        # Attempt selector click with wait. If it fails, raise exception to halt execution.
+                        await page.wait_for_selector(selector, state="visible", timeout=3000)
+                        await page.click(selector, timeout=3000)
+                        logger.info(f"Successfully replayed click via selector: {selector}")
+                    elif x is not None and y is not None:
+                        # Only fall back to coordinates if no selector is present
                         await page.mouse.move(x, y)
                         for ws in session["active_connections"]:
                             try:
@@ -372,6 +506,37 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                     dx = event.get("deltaX", 0)
                     dy = event.get("deltaY", 0)
                     await page.mouse.wheel(dx, dy)
+                elif event_type == "assert_text":
+                    sel = event.get("selector") or event.get("element", {}).get("selector")
+                    expected = event.get("expectedValue", "")
+                    if sel:
+                        await page.wait_for_selector(sel, state="visible", timeout=3000)
+                        text = await page.locator(sel).text_content()
+                        text = text.strip() if text else ""
+                        if expected not in text:
+                            raise AssertionError(f"Text assertion failed: expected '{expected}' to be in '{text}'")
+                    else:
+                        raise AssertionError("Text assertion failed: No selector provided")
+                elif event_type == "assert_url":
+                    expected = event.get("expectedValue", "")
+                    current_url = page.url
+                    if expected not in current_url:
+                        raise AssertionError(f"URL assertion failed: expected '{expected}' to be in '{current_url}'")
+                
+                # Check for 4xx or 5xx API or page failures triggered by the interaction
+                is_submission_candidate = False
+                if event_type == "click":
+                    is_submission_candidate = True
+                elif event_type in ("keypress", "keydown") and event.get("key") == "Enter":
+                    is_submission_candidate = True
+                
+                if is_submission_candidate:
+                    # Wait briefly to let network requests resolve
+                    await asyncio.sleep(1.5)
+                
+                if failed_responses:
+                    err_msg = ", ".join([f"{r['method']} {r['url']} failed with status {r['status']}" for r in failed_responses])
+                    raise Exception(f"API/Navigation Error: {err_msg}")
             except Exception as e:
                 logger.error(f"Error replaying event {event}: {e}")
                 # Mark run step as failed
@@ -382,6 +547,16 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                     step_ref["startedAt"] = step_ref.get("startedAt") or int(started_at * 1000)
                     step_ref["finishedAt"] = int(time.time() * 1000)
                     step_ref["durationMs"] = int((step_ref["finishedAt"] - step_ref["startedAt"]))
+                    
+                    # Capture failure screenshot
+                    try:
+                        if page and not page.is_closed():
+                            screenshot = await page.screenshot(type="jpeg", quality=60)
+                            img_b64 = base64.b64encode(screenshot).decode("utf-8")
+                            step_ref["screenshotOnFailure"] = f"data:image/jpeg;base64,{img_b64}"
+                    except Exception as ss_err:
+                        logger.error(f"Failed to capture screenshot on failure: {ss_err}")
+
                     step_updated = True
 
                     # Update run summaries
@@ -390,6 +565,7 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                     run_ref["failedSteps"] = len([s for s in steps if s.get("status") == "failed"])
                     run_ref["status"] = "failed"
                     run_ref["finishedAt"] = int(time.time() * 1000)
+                    break
             else:
                 # No exception: mark run step as success (rule #1)
                 if step_ref is not None:
@@ -417,7 +593,11 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                     await save_session(session_id)
 
         session["current_event_index"] = None
-        session["status"] = "done"
+        # Set session status based on run outcome
+        if run_ref and run_ref.get("status") == "failed":
+            session["status"] = "failed"
+        else:
+            session["status"] = "done"
         await save_session(session_id)
         
     except Exception as e:
@@ -429,7 +609,7 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
         await cleanup_session_resources(session_id)
 
 @router.post("")
-async def create_session(payload: Dict[str, str], background_tasks: BackgroundTasks):
+async def create_session(payload: Dict[str, Any], background_tasks: BackgroundTasks):
     url = payload.get("url")
     if not url:
         raise HTTPException(status_code=400, detail="URL is required")
@@ -453,7 +633,8 @@ async def create_session(payload: Dict[str, str], background_tasks: BackgroundTa
         "browser": None,
         "context": None,
         "page": None,
-        "screenshot_task": None
+        "screenshot_task": None,
+        "config": payload.get("config", {})
     }
     
     await save_session(session_id)
@@ -462,12 +643,21 @@ async def create_session(payload: Dict[str, str], background_tasks: BackgroundTa
     return serialize_session(sessions[session_id])
 
 @router.get("")
-async def list_sessions():
+async def list_sessions(page: int = 1, limit: int = 10):
     all_sessions = []
+    total = 0
+    pages = 1
     if db is not None:
         try:
+            total = await db.automation_sessions.count_documents({})
+            import math
+            pages = math.ceil(total / limit) if total > 0 else 1
+            
             # Database is the primary registry
-            cursor = db.automation_sessions.find().sort("created_at", -1).limit(50)
+            cursor = db.automation_sessions.find(
+                projection={"events": 0, "storage_state": 0, "milestones": 0, "runs": 0}
+            ).sort("created_at", -1).skip((page - 1) * limit).limit(limit)
+            
             async for doc in cursor:
                 session_id = doc["session_id"]
                 mem_session = sessions.get(session_id)
@@ -477,20 +667,38 @@ async def list_sessions():
                     "url": mem_session["url"] if mem_session else doc["url"],
                     "status": mem_session["status"] if mem_session else doc["status"],
                     "novncUrl": doc["novnc_url"],
-                    "events": mem_session["events"] if mem_session else doc.get("events", []),
                     "createdAt": doc["created_at"].timestamp() if isinstance(doc.get("created_at"), datetime) else doc.get("created_at", 0),
                     "isLive": mem_session is not None
                 })
         except Exception as e:
             logger.error(f"Failed to list sessions from DB: {e}")
-    return all_sessions
+    return {
+        "sessions": all_sessions,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "pages": pages
+    }
 
 @router.get("/{session_id}")
-async def get_session(session_id: str):
+async def get_session(session_id: str, summary: bool = False):
     session = sessions.get(session_id)
     if not session:
         db_sess = await get_session_db(session_id)
         if db_sess:
+            if summary:
+                events_list = db_sess.get("events") or []
+                runs_list = db_sess.get("runs") or []
+                return {
+                    "sessionId": db_sess["session_id"],
+                    "status": db_sess["status"],
+                    "novncUrl": db_sess["novnc_url"],
+                    "url": db_sess["url"],
+                    "eventsCount": len(events_list),
+                    "runsCount": len(runs_list),
+                    "runsFailedCount": len([r for r in runs_list if r.get("status") == "failed"]),
+                    "currentEventIndex": None
+                }
             return {
                 "sessionId": db_sess["session_id"],
                 "status": db_sess["status"],
@@ -498,10 +706,24 @@ async def get_session(session_id: str):
                 "url": db_sess["url"],
                 "events": db_sess["events"],
                 "runs": db_sess.get("runs") or [],
-                "currentEventIndex": None
+                "currentEventIndex": None,
+                "config": db_sess.get("config", {})
             }
         raise HTTPException(status_code=404, detail="Session not found")
         
+    if summary:
+        events_list = session["events"]
+        runs_list = session.get("runs") or []
+        return {
+            "sessionId": session["session_id"],
+            "status": session["status"],
+            "novncUrl": session["novnc_url"],
+            "url": session["url"],
+            "eventsCount": len(events_list),
+            "runsCount": len(runs_list),
+            "runsFailedCount": len([r for r in runs_list if r.get("status") == "failed"]),
+            "currentEventIndex": session.get("current_event_index")
+        }
     return serialize_session(session)
 
 @router.patch("/{session_id}")
@@ -564,10 +786,12 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
     session = sessions.get(session_id)
     events = []
     url = ""
+    config = {}
     
     if session:
         events = session["events"]
         url = session["url"]
+        config = session.get("config", {})
         await cleanup_session_resources(session_id)
     else:
         db_sess = await get_session_db(session_id)
@@ -575,6 +799,7 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
             raise HTTPException(status_code=404, detail="Session not found")
         events = db_sess.get("events", [])
         url = db_sess.get("url", "")
+        config = db_sess.get("config", {})
         
     novnc_url = f"/api/automation-sessions/{session_id}/viewer"
     sessions[session_id] = {
@@ -590,7 +815,8 @@ async def replay_session(session_id: str, background_tasks: BackgroundTasks):
         "browser": None,
         "context": None,
         "page": None,
-        "screenshot_task": None
+        "screenshot_task": None,
+        "config": config
     }
     
     await save_session(session_id)
@@ -602,16 +828,22 @@ async def get_viewer(session_id: str):
     session = sessions.get(session_id)
     url = ""
     status = "idle"
+    config = {}
     if session:
         url = session["url"]
         status = session["status"]
+        config = session.get("config", {})
     else:
         db_sess = await get_session_db(session_id)
         if db_sess:
             url = db_sess["url"]
             status = db_sess["status"]
+            config = db_sess.get("config", {})
         else:
             raise HTTPException(status_code=404, detail="Session not found")
+            
+    width = config.get("viewportWidth", 1280)
+    height = config.get("viewportHeight", 800)
             
     html_content = """<!DOCTYPE html>
 <html lang="en">
@@ -772,7 +1004,7 @@ async def get_viewer(session_id: str):
       <div class="spinner"></div>
       <div id="loadingText">Initializing session...</div>
     </div>
-    <canvas id="vncCanvas" width="1280" height="800" tabindex="0"></canvas>
+    <canvas id="vncCanvas" width="{{ viewport_width }}" height="{{ viewport_height }}" tabindex="0"></canvas>
     <div id="replayPointer" class="replay-pointer" aria-hidden="true"></div>
   </div>
 
@@ -813,53 +1045,70 @@ async def get_viewer(session_id: str):
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/api/automation-sessions/${sessionId}/ws`;
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = "blob";
+    let ws = null;
+    let reconnectTimeout = null;
 
-    ws.onopen = () => {
-      connBadge.textContent = "Connected";
-      connBadge.className = "badge conn";
-      loadingText.textContent = "Waiting for screen stream...";
-    };
-
-    ws.onclose = () => {
-      connBadge.textContent = "Disconnected";
-      connBadge.className = "badge conn dis";
-      statusDot.classList.add("disconnected");
-      loadingOverlay.classList.remove("hidden");
-      loadingText.textContent = "Session closed";
-    };
-
-    ws.onerror = (err) => {
-      console.error("WebSocket error:", err);
-      loadingText.textContent = "Connection error";
-    };
-
-    ws.onmessage = async (event) => {
-      if (event.data instanceof Blob) {
-        loadingOverlay.classList.add("hidden");
-        
-        const blob = event.data;
-        const url = URL.createObjectURL(blob);
-        const img = new Image();
-        img.onload = () => {
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          URL.revokeObjectURL(url);
-        };
-        img.src = url;
-      } else {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === "status") {
-            updateStateUI(msg.status);
-          } else if (msg.type === "replay_pointer") {
-            showReplayPointer(msg.x, msg.y);
-          }
-        } catch(e) {
-          console.error(e);
-        }
+    function connect() {
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
       }
-    };
+      
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "blob";
+
+      ws.onopen = () => {
+        connBadge.textContent = "Connected";
+        connBadge.className = "badge conn";
+        loadingText.textContent = "Waiting for screen stream...";
+      };
+
+      ws.onclose = () => {
+        connBadge.textContent = "Reconnecting...";
+        connBadge.className = "badge conn dis animate-pulse";
+        statusDot.classList.add("disconnected");
+        loadingOverlay.classList.remove("hidden");
+        loadingText.textContent = "Stream disconnected. Reconnecting in 2 seconds...";
+        
+        reconnectTimeout = setTimeout(connect, 2000);
+      };
+
+      ws.onerror = (err) => {
+        console.error("WebSocket error:", err);
+      };
+
+      ws.onmessage = async (event) => {
+        if (event.data instanceof Blob) {
+          loadingOverlay.classList.add("hidden");
+          
+          const blob = event.data;
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            if (canvas.width !== img.width || canvas.height !== img.height) {
+              canvas.width = img.width;
+              canvas.height = img.height;
+            }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+          };
+          img.src = url;
+        } else {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === "status") {
+              updateStateUI(msg.status);
+            } else if (msg.type === "replay_pointer") {
+              showReplayPointer(msg.x, msg.y);
+            }
+          } catch(e) {
+            console.error(e);
+          }
+        }
+      };
+    }
+
+    connect();
 
     canvas.addEventListener("click", (e) => {
       const rect = canvas.getBoundingClientRect();
@@ -900,6 +1149,8 @@ async def get_viewer(session_id: str):
     html_content = html_content.replace("{{ session_id }}", session_id)
     html_content = html_content.replace("{{ target_url }}", url)
     html_content = html_content.replace("{{ initial_status }}", status)
+    html_content = html_content.replace("{{ viewport_width }}", str(width))
+    html_content = html_content.replace("{{ viewport_height }}", str(height))
     
     return HTMLResponse(content=html_content)
 
@@ -923,7 +1174,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                 "browser": None,
                 "context": None,
                 "page": None,
-                "screenshot_task": None
+                "screenshot_task": None,
+                "config": db_sess.get("config", {})
             }
             session = sessions[session_id]
         else:
@@ -954,6 +1206,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                     "type": event_type,
                     "ts": time.time()
                 }
+                has_executed = False
+                is_grouped_update = False
                 
                 try:
                     if event_type == "click":
@@ -966,6 +1220,37 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                     ([x, y]) => {
                                         const el = document.elementFromPoint(x, y);
                                         if (!el) return null;
+                                        
+                                        function generateCSSSelector(element) {
+                                            if (element.id) {
+                                                return `#${CSS.escape(element.id)}`;
+                                            }
+                                            const path = [];
+                                            let current = element;
+                                            while (current && current.nodeType === Node.ELEMENT_NODE) {
+                                                let selector = current.nodeName.toLowerCase();
+                                                if (current.className) {
+                                                    const firstClass = current.className.trim().split(/\s+/)[0];
+                                                    if (firstClass) {
+                                                        selector += `.${CSS.escape(firstClass)}`;
+                                                    }
+                                                }
+                                                let parent = current.parentNode;
+                                                if (parent && parent.nodeType === Node.ELEMENT_NODE) {
+                                                    const siblings = Array.from(parent.children).filter(
+                                                        child => child.nodeName === current.nodeName
+                                                    );
+                                                    if (siblings.length > 1) {
+                                                        const index = siblings.indexOf(current) + 1;
+                                                        selector += `:nth-of-type(${index})`;
+                                                    }
+                                                }
+                                                path.unshift(selector);
+                                                current = current.parentNode;
+                                            }
+                                            return path.join(" > ");
+                                        }
+
                                         let target = el;
                                         while (target && target !== document.body) {
                                             const tag = target.tagName.toUpperCase();
@@ -976,7 +1261,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                                     id: target.id || '',
                                                     className: target.className || '',
                                                     href: target.getAttribute('href') || '',
-                                                    type: target.type || ''
+                                                    type: target.type || '',
+                                                    selector: generateCSSSelector(target)
                                                 };
                                             }
                                             target = target.parentElement;
@@ -986,7 +1272,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                                             text: (el.innerText || el.textContent || '').trim().substring(0, 100),
                                             id: el.id || '',
                                             className: el.className || '',
-                                            type: el.type || ''
+                                            type: el.type || '',
+                                            selector: generateCSSSelector(el)
                                         };
                                     }
                                 """, [x, y])
@@ -998,26 +1285,130 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                             event_record["y"] = y
                             if element_info:
                                 event_record["element"] = element_info
+                                event_record["selector"] = element_info.get("selector")
                                 # If it's a submit button, capture milestone
                                 if element_info.get("type") == "submit":
                                     asyncio.create_task(capture_milestone(session_id, page, "submit_click"))
-                            session["events"].append(event_record)
-                            await save_session(session_id)
+                            has_executed = True
                             
                     elif event_type == "keypress":
                         key = data.get("key")
                         if key:
                             await page.keyboard.press(key)
-                            event_record["key"] = key
-                            session["events"].append(event_record)
-                            await save_session(session_id)
+                            
+                            # Ignore modifier keys so they don't corrupt the typing flow or form separate steps
+                            is_modifier = key in ("Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph", "Tab", "Enter", "Escape")
+                            if is_modifier:
+                                has_executed = False
+                            else:
+                                # Check active element to see if user is typing in a text field
+                                active_el_info = None
+                                try:
+                                    active_el_info = await page.evaluate("""
+                                        () => {
+                                            const el = document.activeElement;
+                                            if (!el) return null;
+                                            
+                                            function generateCSSSelector(element) {
+                                                if (element.id) {
+                                                    return `#${CSS.escape(element.id)}`;
+                                                }
+                                                const path = [];
+                                                let current = element;
+                                                while (current && current.nodeType === Node.ELEMENT_NODE) {
+                                                    let selector = current.nodeName.toLowerCase();
+                                                    if (current.className) {
+                                                        const firstClass = current.className.trim().split(/\s+/)[0];
+                                                        if (firstClass) {
+                                                            selector += `.${CSS.escape(firstClass)}`;
+                                                        }
+                                                    }
+                                                    let parent = current.parentNode;
+                                                    if (parent && parent.nodeType === Node.ELEMENT_NODE) {
+                                                        const siblings = Array.from(parent.children).filter(
+                                                            child => child.nodeName === current.nodeName
+                                                        );
+                                                        if (siblings.length > 1) {
+                                                            const index = siblings.indexOf(current) + 1;
+                                                            selector += `:nth-of-type(${index})`;
+                                                        }
+                                                    }
+                                                    path.unshift(selector);
+                                                    current = current.parentNode;
+                                                }
+                                                return path.join(" > ");
+                                            }
+
+                                            const tag = el.tagName.toUpperCase();
+                                            if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) {
+                                                return {
+                                                    tagName: tag,
+                                                    id: el.id || '',
+                                                    className: el.className || '',
+                                                    type: el.type || '',
+                                                    selector: generateCSSSelector(el)
+                                                };
+                                            }
+                                            return null;
+                                        }
+                                    """)
+                                except Exception as eval_err:
+                                    logger.error(f"Error evaluating active element: {eval_err}")
+
+                                # Grouping/optimizing logic for typing in the same input box
+                                is_printable = len(key) == 1
+                                is_backspace = key == "Backspace"
+                                last_event = session["events"][-1] if session["events"] else None
+                                
+                                should_group = (
+                                    active_el_info is not None 
+                                    and (is_printable or is_backspace)
+                                    and last_event is not None
+                                    and last_event.get("type") in ("input", "keypress")
+                                    and (last_event.get("selector") == active_el_info["selector"] or last_event.get("element", {}).get("selector") == active_el_info["selector"])
+                                )
+
+                                if should_group:
+                                    last_event["type"] = "input"
+                                    last_event["ts"] = time.time()
+                                    if is_printable:
+                                        last_event["key"] = last_event.get("key", "") + key
+                                    elif is_backspace:
+                                        if last_event.get("key"):
+                                            last_event["key"] = last_event["key"][:-1]
+                                    event_record = last_event
+                                    has_executed = True
+                                    is_grouped_update = True
+                                else:
+                                    event_record["key"] = key
+                                    # Populate element info for non-grouped typing start step
+                                    if active_el_info:
+                                        event_record["element"] = active_el_info
+                                        event_record["selector"] = active_el_info["selector"]
+                                        event_record["type"] = "input" if is_printable else "keypress"
+                                    has_executed = True
                     elif event_type == "wheel":
                         delta_x = data.get("deltaX", 0)
                         delta_y = data.get("deltaY", 0)
                         await page.mouse.wheel(delta_x, delta_y)
                         event_record["deltaX"] = delta_x
                         event_record["deltaY"] = delta_y
-                        session["events"].append(event_record)
+                        has_executed = True
+
+                    if has_executed:
+                        # Let browser settle briefly
+                        await asyncio.sleep(0.15)
+                        try:
+                            if page and not page.is_closed():
+                                event_record["url"] = page.url
+                                screenshot = await page.screenshot(type="jpeg", quality=60)
+                                img_b64 = base64.b64encode(screenshot).decode("utf-8")
+                                event_record["screenshot"] = f"data:image/jpeg;base64,{img_b64}"
+                        except Exception as ss_err:
+                            logger.error(f"Failed to capture step screenshot/URL: {ss_err}")
+
+                        if not is_grouped_update:
+                            session["events"].append(event_record)
                         await save_session(session_id)
                 except Exception as e:
                     logger.error(f"Error handling live interaction on {session_id}: {e}")
