@@ -9,10 +9,11 @@ import socket
 from datetime import datetime, timezone
 from typing import Dict, List, Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse
 from playwright.async_api import async_playwright
 from motor.motor_asyncio import AsyncIOMotorClient
 from app.core.config import settings
+from bson import ObjectId
 
 def is_internal_ip(url_str: str) -> bool:
     try:
@@ -114,7 +115,6 @@ async def capture_session_step(session_id: str, page: Any, event_type: str):
     except Exception as e:
         logger.error(f"Failed to capture {event_type} step for {session_id}: {e}")
 
-from bson import ObjectId
 
 def clean_mongo_doc(doc: Any) -> Any:
     if isinstance(doc, list):
@@ -350,6 +350,21 @@ async def cleanup_session_resources(session_id: str):
         except Exception:
             pass
             
+    context = session.get("context")
+    if context:
+        try:
+            run_id = session.get("run_id")
+            if run_id:
+                artifact_dir = f"data/artifacts/{session_id}/{run_id}"
+            else:
+                artifact_dir = f"data/artifacts/{session_id}"
+            import os
+            os.makedirs(artifact_dir, exist_ok=True)
+            await context.tracing.stop(path=f"{artifact_dir}/trace.zip")
+            await context.close()
+        except Exception:
+            pass
+            
     browser = session.get("browser")
     if browser:
         try:
@@ -435,15 +450,22 @@ async def run_session(session_id: str, url: str):
         geolocation = config.get("geolocation")
         permissions = ["geolocation"] if geolocation else []
         
+        import os
+        artifact_dir = f"data/artifacts/{session_id}"
+        os.makedirs(artifact_dir, exist_ok=True)
+
         context = await browser.new_context(
             viewport={"width": width, "height": height},
             storage_state=storage_state,
             ignore_https_errors=ignore_https_errors,
             user_agent=user_agent,
             geolocation=geolocation,
-            permissions=permissions
+            permissions=permissions,
+            record_video_dir=artifact_dir,
+            record_video_size={"width": width, "height": height}
         )
         session["context"] = context
+        await context.tracing.start(screenshots=True, snapshots=True, sources=True)
         
         # Enable SSRF routing protection
         await context.route("**/*", route_ssrf_protection)
@@ -518,15 +540,23 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
         geolocation = config.get("geolocation")
         permissions = ["geolocation"] if geolocation else []
         
+        import os
+        artifact_dir = f"data/artifacts/{session_id}/{run_id}"
+        os.makedirs(artifact_dir, exist_ok=True)
+
         context = await browser.new_context(
             viewport={"width": width, "height": height},
             storage_state=storage_state,
             ignore_https_errors=ignore_https_errors,
             user_agent=user_agent,
             geolocation=geolocation,
-            permissions=permissions
+            permissions=permissions,
+            record_video_dir=artifact_dir,
+            record_video_size={"width": width, "height": height}
         )
         session["context"] = context
+        session["run_id"] = run_id
+        await context.tracing.start(screenshots=True, snapshots=True, sources=True)
         
         # Enable SSRF routing protection
         await context.route("**/*", route_ssrf_protection)
@@ -586,17 +616,16 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
                 break
                 
             event_type = event.get("type")
-            if event_type in ("session_start", "session_stop"):
-                continue
             session["current_event_index"] = event_index
             ts = event.get("ts")
             
-            # Add realistic delay if timestamp is present
-            if last_ts is not None and ts is not None:
-                delay = ts - last_ts
-                await asyncio.sleep(min(max(delay, 0.2), 3.0))
-            else:
-                await asyncio.sleep(1.0)
+            if event_type not in ("session_start", "session_stop"):
+                # Add realistic delay if timestamp is present
+                if last_ts is not None and ts is not None:
+                    delay = ts - last_ts
+                    await asyncio.sleep(min(max(delay, 0.2), 3.0))
+                else:
+                    await asyncio.sleep(1.0)
                 
             last_ts = ts
             
@@ -627,7 +656,9 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
             started_at = time.time()
             failed_responses.clear()
             try:
-                if event_type == "click":
+                if event_type in ("session_start", "session_stop"):
+                    pass # Lifecycle events automatically succeed without Playwright action
+                elif event_type == "click":
                     selector = event.get("selector") or event.get("element", {}).get("selector")
                     x = event.get("x")
                     y = event.get("y")
@@ -750,10 +781,16 @@ async def replay_session_task(session_id: str, events: List[Dict[str, Any]], run
 
         session["current_event_index"] = None
         # Set session status based on run outcome
-        if run_ref and run_ref.get("status") == "failed":
-            session["status"] = "failed"
+        if run_ref:
+            if run_ref.get("status") != "failed":
+                run_ref["status"] = "completed"
+                run_ref["finishedAt"] = int(time.time() * 1000)
+                session["status"] = "done"
+            else:
+                session["status"] = "failed"
         else:
             session["status"] = "done"
+            
         await save_session(session_id)
         
     except Exception as e:
@@ -1320,6 +1357,48 @@ async def get_viewer(session_id: str):
     html_content = html_content.replace("{{ viewport_height }}", str(height))
     
     return HTMLResponse(content=html_content)
+
+@router.get("/{session_id}/video")
+async def get_session_video(session_id: str):
+    import os
+    artifact_dir = f"data/artifacts/{session_id}"
+    if not os.path.exists(artifact_dir):
+        raise HTTPException(status_code=404, detail="Artifacts not found")
+    
+    for root, dirs, files in os.walk(artifact_dir):
+        for file in files:
+            if file.endswith(".webm"):
+                return FileResponse(os.path.join(root, file), media_type="video/webm")
+    raise HTTPException(status_code=404, detail="Video not found")
+
+@router.get("/{session_id}/trace")
+async def get_session_trace(session_id: str):
+    import os
+    trace_path = f"data/artifacts/{session_id}/trace.zip"
+    if not os.path.exists(trace_path):
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return FileResponse(trace_path, media_type="application/zip", filename=f"{session_id}_trace.zip")
+
+@router.get("/{session_id}/runs/{run_id}/video")
+async def get_run_video(session_id: str, run_id: str):
+    import os
+    artifact_dir = f"data/artifacts/{session_id}/{run_id}"
+    if not os.path.exists(artifact_dir):
+        raise HTTPException(status_code=404, detail="Artifacts not found")
+    
+    for root, dirs, files in os.walk(artifact_dir):
+        for file in files:
+            if file.endswith(".webm"):
+                return FileResponse(os.path.join(root, file), media_type="video/webm")
+    raise HTTPException(status_code=404, detail="Video not found")
+
+@router.get("/{session_id}/runs/{run_id}/trace")
+async def get_run_trace(session_id: str, run_id: str):
+    import os
+    trace_path = f"data/artifacts/{session_id}/{run_id}/trace.zip"
+    if not os.path.exists(trace_path):
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return FileResponse(trace_path, media_type="application/zip", filename=f"{run_id}_trace.zip")
 
 @router.websocket("/{session_id}/ws")
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
